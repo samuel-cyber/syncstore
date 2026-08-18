@@ -3,27 +3,35 @@
 Derived from `SyncStore_Product_Description_and_PRD_v3_Broad_Trade.docx` (v3, Broad Trade Edition).
 Text extraction of the PRD lives at `docs/PRD_extracted.txt`.
 
-Status: **proposal awaiting sign-off. No application code written yet.**
+Status: **architecture accepted.** The database/domain foundation is built (schema, migrations,
+deterministic seed, money/clock primitives, tests). Everything from Phase 1 onward is still to do —
+see `README.md` for what exists today and `docs/DATA_MODEL.md` for the schema as built.
+
+Where this document and the code disagree, the code wins; the sections below have been updated to
+match what was actually built.
 
 ---
 
-## 0. Current repository state
+## 0. Environment and current state
 
 | Item | State |
 |---|---|
-| Git | `main`, **zero commits**, remote `git@github.com:samuel-cyber/syncstore.git` |
-| Files | PRD `.docx`, `.claude/settings.local.json`, `docs/` |
-| Application code | none |
-| Node / npm | v22.23.2 / 10.9.8 — npm registry reachable |
-| `node:sqlite` | available (`DatabaseSync`, `StatementSync`) — verified |
-| TS type-stripping | enabled by default (`process.features.typescript === 'strip'`) — verified |
-| PostgreSQL | **not installed** |
-| Docker | **not installed** |
+| Git | branch `backend-core`, off `main` (`f5dd930`) |
+| Node / npm | v22.23.2 / 10.9.8 |
+| Prisma / TypeScript | 7.9.1 / 7.0.2 |
+| PostgreSQL server | **not installed**, and not needed — PGlite 0.5.5 provides PostgreSQL 18.3 in WebAssembly |
+| Docker | **not installed**, not needed |
+| TS type-stripping | enabled by default (`process.features.typescript === 'strip'`) |
+| Built so far | schema (18 tables), 2 migrations, deterministic seed, money/clock primitives, 85 tests |
 
-Verified by probe, not assumed:
-- `node --test` runs `.ts` test files directly, no test framework, no build step.
-- `node:sqlite` supports `BEGIN`/`ROLLBACK`, `UNIQUE` constraint violations (idempotency),
-  and `BEFORE UPDATE ... RAISE(ABORT)` triggers (append-only ledger enforcement).
+Verified by probe rather than assumed:
+- `node --test` runs `.ts` files directly — no test framework, no build step.
+- PGlite is genuine PostgreSQL 18.3: enums, `plpgsql` triggers, CHECK constraints, `BIGSERIAL`,
+  `gen_random_uuid()`, window functions and `CREATE DATABASE` all work.
+- `@electric-sql/pglite-socket` exposes it over TCP, so Prisma Migrate and Prisma Client connect
+  exactly as they would to a managed server.
+- **Caveat found the hard way:** that socket server shares one PostgreSQL *session* across all
+  connections, so `SET search_path` leaks between them. See R-15.
 
 ---
 
@@ -56,7 +64,7 @@ database. One process, one deployable, one `npm run dev`. Nothing on stage touch
 │ PURE FUNCTIONS     │   │ SQL lives ONLY in  │   │ PaymentAdapter    │
 │ state machines     │   │ repositories.      │   │  └ Simulated      │
 │ reconciliation     │   │ migrations/*.sql   │   │ MessageGateway    │
-│ trust score        │   │ node:sqlite        │   │  └ SimulatedWA    │
+│ trust score        │   │ Prisma + Postgres  │   │  └ SimulatedWA    │
 │ anomaly            │   │                    │   │                   │
 │ no I/O, no clock,  │   │                    │   │ (Wema / real      │
 │ no randomness      │   │                    │   │  WhatsApp = future│
@@ -90,7 +98,7 @@ reproducible byte-for-byte. This is what makes constraints 6, 7 and 8 true rathe
 - Command level: `ledger_events.dedupe_key UNIQUE` (nullable) so a double-clicked *Allocate* or
   *Post adjustment* cannot post twice.
 
-**4. Money is integer kobo.** Every column is `*_minor INTEGER`. No floats anywhere in the stack;
+**4. Money is integer kobo.** Every column is `*_minor BIGINT` (`INTEGER` would cap at ₦21.4m). No floats anywhere in the stack;
 formatting happens only at the render edge. Rounding is defined once, in `domain/money.ts`.
 
 **5. One webhook path for real and simulated events.**
@@ -108,11 +116,11 @@ code rather than a parallel test-only branch.
 | Concern | Choice | Why |
 |---|---|---|
 | App | Next.js (App Router) + React, TypeScript | PRD §13; one process instead of two servers + CORS |
-| Database | **SQLite via `node:sqlite`** | see Decision D-1 below; zero deps, zero external services |
+| Database | **PostgreSQL 18 + Prisma 7** | Decision D-1, resolved: PRD §13 as written. Locally served by PGlite (WASM Postgres) over TCP, so there is still nothing to install |
 | Tests | `node --test` | verified working on `.ts` with no framework — 0 test deps |
 | Auth | `node:crypto` scrypt + HMAC-signed httpOnly cookie | PRD §13 session auth; 0 deps |
 | IDs | `crypto.randomUUID()` (ULID-ish sortable ids for events) | 0 deps |
-| Styling | see Decision D-2 | |
+| Styling | see Decision D-2 (still open) | |
 
 Runtime dependency budget: **`next`, `react`, `react-dom`.** That is the whole list.
 
@@ -229,7 +237,7 @@ syncstore/
 │
 ├── tests/
 │   ├── unit/                      # domain only. no DB. milliseconds.
-│   ├── integration/               # services against :memory: SQLite
+│   ├── integration/               # real PostgreSQL, isolated schema per file
 │   ├── acceptance/                # one test per PRD §21 criterion
 │   └── fixtures/                  # golden trust-score & scenario snapshots
 │
@@ -318,8 +326,8 @@ Maps 1:1 onto PRD §7 Core Data Model. Every amount is `INTEGER` minor units (ko
 ### C.4 Portability
 
 All SQL is confined to `src/db/migrations/*.sql` and `src/db/repositories/*.ts`. The dialect surface we
-use is deliberately narrow (no SQLite-specific expressions in queries), so a PostgreSQL swap is a
-migration rewrite plus a driver change in `connection.ts` — not an application rewrite.
+target is PostgreSQL throughout. The bundled PGlite dev server speaks the real Postgres wire
+protocol, so moving to a managed Postgres is a `DATABASE_URL` change and nothing else.
 
 ---
 
@@ -536,7 +544,7 @@ Home, Customer List, Create Transaction, Exception Detail, Demo Mode follow.
 - anomaly boundaries: −34.9% (no alert) vs −35.0% (alert); insufficient-baseline case
 - template rendering
 
-**Integration — `tests/integration/`, services against `:memory:` SQLite**
+**Integration — `tests/integration/`, real PostgreSQL, one isolated schema per file**
 - **idempotency**: same key twice → one ledger event, one payment, identical response body
 - append-only triggers reject `UPDATE`/`DELETE` on every protected table
 - partial-payment sequences leave exact outstanding balances
@@ -568,40 +576,42 @@ the screens. For a hackathon, UI test infrastructure would cost more than it pro
 
 | # | Risk | Severity | Mitigation |
 |---|---|---|---|
-| **R-1** | **SQLite instead of PRD §13's PostgreSQL.** Neither Postgres nor Docker is installed here. | High (needs sign-off) | SQLite gives us the PRD's own "zero external dependency" demo-reliability metric. All SQL confined to `migrations/` + `repositories/`, dialect surface kept narrow → Postgres becomes a migration rewrite, not an app rewrite. Judge answer: "SQLite for demo determinism; the data access layer is Postgres-ready." **Decision D-1.** |
-| **R-2** | Native TS type-stripping is verified for `node --test`, but the **Next.js + explicit `.ts` import-extension interaction is unverified**. | Medium | Phase 0 spike task. If it fights us, add exactly one devDependency (`tsx` or `vitest`) rather than contorting the source layout. Flagged early because it changes the import convention everywhere. |
+| **R-1** | ~~SQLite instead of PostgreSQL.~~ **RESOLVED** — PostgreSQL retained per PRD §13, with PGlite (PostgreSQL 18 in WebAssembly) serving it locally over TCP. No Docker and no system install, so the "zero external dependency" demo metric holds without deviating from the PRD. | Closed | Residual: PGlite's socket server shares one session across connections (see R-15). |
+| **R-2** | Native TS type-stripping works for `node --test` and for the seed/scripts (verified). The **Next.js + explicit `.ts` import-extension interaction is still unverified** — no frontend exists yet. | Medium | Confirm when the app shell lands. If it fights us, add exactly one devDependency (`tsx`) rather than contorting the source layout. `erasableSyntaxOnly` is already on in `tsconfig.json`, so no `enum`/`namespace`/parameter-property can creep in meanwhile. |
 | **R-3** | Type-stripping cannot compile `enum`, `namespace`, or constructor parameter properties. | Low | Convention: `as const` objects + union types (already used in the probe), plain classes, `import type` for type-only imports. Documented in `README.md`. |
-| **R-4** | `node:sqlite` is experimental in Node 22 and prints a warning. | Low | Pin `engines.node = "22.x"`, commit the version, document it. API is the same shape as `better-sqlite3`, so switching is a one-file change if it ever misbehaves. |
+| **R-4** | PGlite is a WASM build, not the canonical Postgres server; a subtle behavioural difference could hide until deployment. | Low | It is genuinely PostgreSQL 18 — enums, `plpgsql` triggers, CHECK constraints, `BIGSERIAL`, `gen_random_uuid()` and window functions are all exercised by the test suite. `DATABASE_URL` points at a real server whenever one is available. |
 | **R-5** | **Feature creep** — 8 screens and 8 PRD requirement groups in hackathon time. | High | Phase gates; explicit screen priority order; the P2 list is banned outright. Every phase ends demoable, so we can stop at any boundary and still have a demo. |
 | **R-6** | Determinism leaks (a stray `Date.now()` in domain code) silently break replay and golden tests. | Medium | The grep gate in `npm test`. Cheap, mechanical, catches it on the commit that introduces it. |
 | **R-7** | Over-engineering reconciliation into a scoring engine. | Medium | Rule set **frozen at R1–R5** and two thresholds. New rules need a written justification. |
 | **R-8** | Trust Score weights are the PRD's own illustrative numbers; a judge may read them as validated. | Medium | UI labels them "illustrative MVP weighting — not validated for production" (PRD §9's language). Never presented as a credit-bureau score (PRD §17). |
 | **R-9** | Demo reset leaves partial state and corrupts a second run. | Medium | Reset = delete the DB file, migrate, re-seed. Never partial `DELETE`s. Acceptance test 7 asserts identical ledger hash across runs. |
 | **R-10** | Overpayment / multi-invoice remainder is the classic ledger hole. | Medium | `unapplied_credit_minor` is a first-class projection plus a `CHECK` constraint making over-allocation structurally impossible. Direct unit coverage. |
-| **R-11** | SQLite single-writer contention under the 2.5 s poll from several browser tabs. | Low | WAL mode; polling endpoint is one indexed `MAX(seq)` read; writes are short. Single-presenter demo load. |
+| **R-11** | PGlite serialises all queries onto one WASM instance, so concurrent load queues. | Low | Polling is one indexed `MAX(seq)` read and writes are short. Single-presenter demo load. `PG_MAX_CONNECTIONS` is raised from the default of 1. |
 | **R-12** | Live-demo failure on stage. | Medium | Everything is local and simulated. `npm run demo:reset` returns a clean state in seconds, plus the PRD §14 recorded backup walkthrough. |
 | **R-13** | Judges probe "is this really AI?" | Low | Scripted one-liners: the score is a published six-factor weighted sum computed from the ledger; the alert is a trailing-average comparison against a fixed threshold. Nothing is trained, by design (PRD §10). |
-| **R-14** | Scope of "immutable" misunderstood mid-build and someone adds an `UPDATE` to a ledger table. | Low | Enforced by database triggers, not convention — the write fails loudly in tests. |
+| **R-14** | Scope of "immutable" misunderstood mid-build and someone adds an `UPDATE` to a ledger table. | Low | **Now enforced**: `plpgsql` triggers on nine historical tables reject `UPDATE`/`DELETE`, with tests asserting each. |
+| **R-15** | `pglite-socket` shares one PostgreSQL session across all TCP connections, so `SET search_path` leaks between them and can silently target the wrong schema. | Medium | Verified and handled: the test helper pins the schema in the same round trip as each statement, and `npm test` runs files with `--test-concurrency=1`. Both are no-ops against a real server. Documented in `docs/DATA_MODEL.md` §7. |
 
 ---
 
 ## Decisions needing your sign-off before Phase 0
 
-**D-1 — Database.** Recommend **SQLite via `node:sqlite`** for the hackathon, with SQL isolated for a
-later Postgres swap. This deviates from PRD §13, which names PostgreSQL. The alternative that keeps
-Postgres is a hosted instance (Neon/Supabase), which introduces the exact on-stage network dependency
-PRD §2 and §16 tell us to eliminate. *Your call.*
+**D-1 — Database. RESOLVED: PostgreSQL + Prisma.** My original recommendation (SQLite) was
+overruled, and the outcome is better than either option I offered: PGlite serves genuine PostgreSQL 18
+in-process over a TCP socket, so we keep PRD §13's PostgreSQL *and* the zero-external-dependency demo
+guarantee, with no Docker and no install. Built and tested.
 
 **D-2 — Styling.** Eight screens of hand-written CSS is real hackathon hours. Recommend **Tailwind v4**
 as a single build-time dependency (no runtime cost). Strictly speaking it is not required by the PRD,
 so it brushes against constraint 3 — hence flagging rather than assuming. Fallback: one global
 stylesheet with design tokens. *Your call.*
 
-**D-3 — Demo sector.** PRD Build-Lock §1 leaves the trade category to the team ("whichever sector the
-team can validate most strongly"; the ledger logic is identical). The PRD's own examples use building
-materials — Adeyemi Wholesale supplying Grace Retail & Trading, cement bags, a 12-bag short-delivery
-dispute. Recommend seeding exactly that so the demo data matches the document. *Confirm or name
-another sector.*
+**D-4 — First commit. RESOLVED.** `f5dd930` landed this document; work now continues on the
+`backend-core` branch. A `.gitignore` is in place (it excludes `.data/`, `.env` and the generated
+Prisma client).
 
-**D-4 — First commit.** The repo has zero commits. Recommend committing the PRD, this document, and a
-`.gitignore` as the baseline before any code lands, so the phase boundaries are legible in history.
+**D-3 — Demo sector. RESOLVED: building materials**, matching the PRD's own worked example (Adeyemi
+Wholesale → Grace Retail & Trading, 200 bags of cement at ₦600,000, ₦300,000 part payment, 12-bag
+short-delivery dispute at ₦36,000). Implemented in the seed.
+
+**D-2 — Styling. STILL OPEN.** Not needed until the app shell exists.

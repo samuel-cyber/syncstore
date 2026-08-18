@@ -1,0 +1,42 @@
+{
+  "name": "syncstore",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared trade-credit operating layer for independent wholesalers/distributors",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "pg": "node ./scripts/pg.ts",
+    "pg:fresh": "node ./scripts/pg.ts --fresh",
+    "db:validate": "prisma validate",
+    "db:format": "prisma format",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy",
+    "db:diff": "prisma migrate diff --from-migrations prisma/migrations --to-schema prisma/schema.prisma --script",
+    "db:status": "prisma migrate status",
+    "db:reset": "prisma migrate reset --force",
+    "db:seed": "node ./prisma/seed.ts",
+    "db:setup": "npm run db:deploy && npm run db:generate && npm run db:seed",
+    "db:studio": "prisma studio",
+    "check:structure": "bash ./scripts/check-structure.sh",
+    "typecheck": "tsc --noEmit",
+    "test": "node --env-file-if-exists=.env --test --test-concurrency=1 \"tests/**/*.test.ts\"",
+    "test:unit": "node --test \"tests/unit/**/*.test.ts\"",
+    "check": "npm run check:structure && npm run db:validate && npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.5.5",
+    "@prisma/adapter-pg": "^7.9.1",
+    "@prisma/client": "^7.9.1",
+    "@types/node": "^26.2.0",
+    "dotenv": "^17.4.2",
+    "prisma": "^7.9.1",
+    "typescript": "^7.0.2"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite-socket": "^0.2.8"
+  }
+}

@@ -1,0 +1,835 @@
+// =============================================================================
+//  SyncStore — shared trade-credit ledger
+//  PostgreSQL schema (Prisma 7)
+//
+//  Design rules enforced throughout this file:
+//
+//   1. MONEY IS INTEGER KOBO. Every monetary column is `BigInt` (Postgres
+//      BIGINT) named `*Minor`. There are no floats or Decimals for money
+//      anywhere in the system. Formatting to naira happens only at the
+//      render edge.
+//
+//   2. APPEND-ONLY LEDGER. `LedgerEvent` is the single source of truth for
+//      material financial facts. It and the other historical tables are
+//      protected by database triggers that reject UPDATE and DELETE (see
+//      migration `..._ledger_integrity`). Corrections are new rows, never
+//      rewrites.
+//
+//   3. PROJECTIONS ARE DERIVED, NEVER AUTHORITATIVE. Columns marked
+//      [PROJECTION] are a pure fold of the LedgerEvent stream and can be
+//      rebuilt from scratch at any time. They exist for read performance.
+//
+//   4. `updatedAt` SIGNALS MUTABILITY. A model with `updatedAt` is mutable.
+//      A model without it is append-only and trigger-protected.
+//
+//  Not yet modelled, deliberately (later phases): RiskAlert (anomaly
+//  detection), ReconciliationDecision (matching engine audit), DemoRun.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+// Prisma 7: the connection URL lives in `prisma.config.ts` (for Migrate) and
+// reaches the client via the `@prisma/adapter-pg` driver adapter — see
+// `src/db/client.ts`. It is intentionally absent from this block.
+datasource db {
+  provider = "postgresql"
+}
+
+// =============================================================================
+//  ENUMS — controlled vocabularies
+// =============================================================================
+
+enum UserRole {
+  ADMIN // full access, including manual ledger adjustments (FR-A3)
+  OPERATOR // collections staff: create transactions, record collections
+
+  @@map("user_role")
+}
+
+enum CustomerStatus {
+  ACTIVE
+  INACTIVE // deactivated; history preserved (FR-B1)
+
+  @@map("customer_status")
+}
+
+enum ChannelKind {
+  PHONE
+  WHATSAPP
+  BANK_PAYER_REF // payer identifier seen on incoming payments; used for matching
+
+  @@map("channel_kind")
+}
+
+enum CreditAccountState {
+  ACTIVE
+  ON_HOLD // credit suspended; existing obligations remain
+  CLOSED
+
+  @@map("credit_account_state")
+}
+
+/// Payment-derived state of an obligation.
+///
+/// NOTE: `DISPUTED` is deliberately NOT a member. A transaction can be
+/// partially paid *and* disputed simultaneously, so collapsing both into one
+/// column would destroy information. The display status required by FR-C3 is
+/// derived: `hasOpenException ? DISPUTED : status`.
+enum TransactionStatus {
+  OPEN // nothing settled yet
+  PARTIALLY_PAID // 0 < paid+credited < amount
+  SETTLED // paid+credited == amount
+  CANCELLED // voided before any settlement (ADMIN only)
+
+  @@map("transaction_status")
+}
+
+/// The four normalized event kinds the payment adapter may emit (PRD §12).
+enum PaymentEventKind {
+  PAYMENT_RECEIVED
+  PAYMENT_PENDING
+  PAYMENT_REVERSED
+  PAYMENT_FAILED
+
+  @@map("payment_event_kind")
+}
+
+/// What ingestion did with a raw payment event. Recorded so a replayed or
+/// duplicated webhook delivery is visible rather than invisible.
+enum PaymentEventOutcome {
+  ACCEPTED // produced a ledger effect
+  DUPLICATE // idempotency key already seen; no ledger effect
+  REJECTED // malformed or unprocessable; no ledger effect
+
+  @@map("payment_event_outcome")
+}
+
+enum PaymentMatchStatus {
+  PENDING // provider says funds not final yet
+  UNMATCHED // confidence below review floor; awaiting human review
+  SUGGESTED // confidence in review band; suggestion queued, NOT applied
+  PARTIALLY_ALLOCATED // 0 < allocated < amount
+  MATCHED // fully allocated
+  REVERSED // terminal: provider reversed the payment
+  FAILED // terminal: provider failed the payment
+
+  @@map("payment_match_status")
+}
+
+enum AdjustmentKind {
+  CREDIT_NOTE // e.g. upheld short-delivery dispute
+  WRITE_OFF // uncollectable balance
+  CASH_COLLECTION // cash taken outside the payment rail
+  CORRECTION // operator correction, always forward-only
+
+  @@map("adjustment_kind")
+}
+
+/// Direction of an adjustment against what the customer owes.
+enum AdjustmentDirection {
+  CREDIT // reduces the customer's obligation
+  DEBIT // increases the customer's obligation
+
+  @@map("adjustment_direction")
+}
+
+enum ExceptionType {
+  SHORT_DELIVERY
+  DAMAGED_GOODS
+  WRONG_QUANTITY
+  AMBIGUOUS_PAYMENT
+  OTHER
+
+  @@map("exception_type")
+}
+
+enum ExceptionStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED_UPHELD // claim accepted; a CREDIT_NOTE adjustment is posted
+  RESOLVED_REJECTED // claim declined; no ledger effect, reason recorded
+  WITHDRAWN
+
+  @@map("exception_status")
+}
+
+/// Every material financial fact. Append-only.
+enum LedgerEventType {
+  TRANSACTION_CREATED
+  TRANSACTION_CANCELLED
+  PAYMENT_RECEIVED
+  PAYMENT_ALLOCATED
+  PAYMENT_UNALLOCATED // reverses an allocation via a NEW event
+  PAYMENT_REVERSED
+  PAYMENT_FAILED
+  ADJUSTMENT_POSTED
+  EXCEPTION_OPENED
+  EXCEPTION_RESOLVED
+  CREDIT_LIMIT_CHANGED
+
+  @@map("ledger_event_type")
+}
+
+enum BehaviourSnapshotStatus {
+  SCORED
+  INSUFFICIENT_HISTORY // below the FR-G2 minimum-history threshold
+
+  @@map("behaviour_snapshot_status")
+}
+
+enum TrustBand {
+  HIGH_RISK // 0–39
+  WATCH // 40–59
+  GOOD // 60–79
+  STRONG // 80–100
+
+  @@map("trust_band")
+}
+
+enum MessageDirection {
+  OUTBOUND
+  INBOUND
+
+  @@map("message_direction")
+}
+
+/// The five simulated WhatsApp templates required by PRD §11.
+enum MessageTemplate {
+  PAYMENT_CONFIRMATION
+  PARTIAL_PAYMENT_CONFIRMATION
+  BALANCE_SUMMARY
+  STATEMENT_RESPONSE
+  DISPUTE_ACKNOWLEDGEMENT
+
+  @@map("message_template")
+}
+
+enum MessageStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  FAILED
+
+  @@map("message_status")
+}
+
+// =============================================================================
+//  ORGANISATION & IDENTITY
+// =============================================================================
+
+/// The wholesaler/distributor. Tenant root for every other record.
+model Distributor {
+  id               String   @id @default(uuid()) @db.Uuid
+  name             String
+  slug             String   @unique
+  currency         String   @default("NGN") @db.Char(3)
+  timezone         String   @default("Africa/Lagos")
+  businessCategory String?  @map("business_category")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  users        User[]
+  customers    Customer[]
+  transactions Transaction[]
+  paymentEvent PaymentEvent[]
+  payments     Payment[]
+  adjustments  Adjustment[]
+  exceptions   Exception[]
+  ledgerEvents LedgerEvent[]
+  messages     MessageEvent[]
+  auditEvents  AuditEvent[]
+
+  @@map("distributors")
+}
+
+/// Dashboard operator. Roles per FR-A2; ADMIN gates sensitive actions (FR-A3).
+model User {
+  id            String   @id @default(uuid()) @db.Uuid
+  distributorId String   @map("distributor_id") @db.Uuid
+  email         String   @unique
+  name          String
+  passwordHash  String   @map("password_hash")
+  role          UserRole @default(OPERATOR)
+  isActive      Boolean  @default(true) @map("is_active")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  distributor Distributor @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+
+  createdCustomers    Customer[]      @relation("CustomerCreatedBy")
+  createdTransactions Transaction[]   @relation("TransactionCreatedBy")
+  createdAllocations  Allocation[]    @relation("AllocationCreatedBy")
+  createdAdjustments  Adjustment[]    @relation("AdjustmentCreatedBy")
+  openedExceptions    Exception[]     @relation("ExceptionOpenedBy")
+  resolvedExceptions  Exception[]     @relation("ExceptionResolvedBy")
+  exceptionNotes      ExceptionNote[]
+  ledgerEvents        LedgerEvent[]   @relation("LedgerEventActor")
+  auditEvents         AuditEvent[]    @relation("AuditEventActor")
+
+  @@index([distributorId, role])
+  @@map("users")
+}
+
+// =============================================================================
+//  CUSTOMER RELATIONSHIP
+// =============================================================================
+
+/// The retailer / contractor / business customer being supplied on credit.
+model Customer {
+  id              String         @id @default(uuid()) @db.Uuid
+  distributorId   String         @map("distributor_id") @db.Uuid
+  name            String
+  /// Distributor's own reference for this customer (FR-B2). Optional.
+  externalRef     String?        @map("external_ref")
+  businessType    String?        @map("business_type")
+  address         String?
+  status          CustomerStatus @default(ACTIVE)
+  createdByUserId String?        @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  distributor Distributor @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  createdBy   User?       @relation("CustomerCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  creditAccount CreditAccount?
+  channels      CustomerChannel[]
+  transactions  Transaction[]
+  payments      Payment[]
+  adjustments   Adjustment[]
+  exceptions    Exception[]
+  snapshots     BehaviourSnapshot[]
+  messages      MessageEvent[]
+  ledgerEvents  LedgerEvent[]
+
+  // Two customers of the same distributor may not share an external reference.
+  // NULLs are distinct in Postgres, so unreferenced customers are unaffected.
+  @@unique([distributorId, externalRef])
+  @@index([distributorId, status])
+  @@index([distributorId, name])
+  @@map("customers")
+}
+
+/// Contact and payment-identity channels for a customer.
+/// `BANK_PAYER_REF` rows are what incoming payments are matched against.
+model CustomerChannel {
+  id         String      @id @default(uuid()) @db.Uuid
+  customerId String      @map("customer_id") @db.Uuid
+  kind       ChannelKind
+  value      String
+  isPrimary  Boolean     @default(false) @map("is_primary")
+  verified   Boolean     @default(false)
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([customerId, kind, value])
+  // Reverse lookup during payment matching: payer ref -> customer.
+  @@index([kind, value])
+  @@map("customer_channels")
+}
+
+/// The trade-credit relationship state (PRD §7 CreditAccount).
+model CreditAccount {
+  id         String @id @default(uuid()) @db.Uuid
+  customerId String @unique @map("customer_id") @db.Uuid
+
+  creditLimitMinor     BigInt @default(0) @map("credit_limit_minor")
+  /// [PROJECTION] total currently owed across open obligations.
+  exposureMinor        BigInt @default(0) @map("exposure_minor")
+  /// [PROJECTION] funds received that are not yet applied to an obligation.
+  /// Overpayments land here rather than being silently absorbed.
+  unappliedCreditMinor BigInt @default(0) @map("unapplied_credit_minor")
+
+  /// Default payment terms for this relationship, in days.
+  termsDays Int                @default(14) @map("terms_days")
+  state     CreditAccountState @default(ACTIVE)
+  createdAt DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("credit_accounts")
+}
+
+// =============================================================================
+//  OBLIGATIONS
+// =============================================================================
+
+/// A sale / credit obligation (FR-C1). The amount owed is `amountMinor`;
+/// settlement progress lives in the two projection columns.
+model Transaction {
+  id            String  @id @default(uuid()) @db.Uuid
+  distributorId String  @map("distributor_id") @db.Uuid
+  customerId    String  @map("customer_id") @db.Uuid
+  /// Human invoice reference. Unique per distributor when present; used as a
+  /// high-confidence matching signal against payment narrations.
+  invoiceRef    String? @map("invoice_ref")
+  description   String?
+
+  amountMinor         BigInt            @map("amount_minor")
+  /// [PROJECTION] sum of effective (non-reversed) allocations.
+  amountPaidMinor     BigInt            @default(0) @map("amount_paid_minor")
+  /// [PROJECTION] sum of CREDIT adjustments (credit notes, write-offs).
+  amountCreditedMinor BigInt            @default(0) @map("amount_credited_minor")
+  /// [PROJECTION] derived from the two columns above.
+  status              TransactionStatus @default(OPEN)
+
+  termsDays       Int       @map("terms_days")
+  issuedAt        DateTime  @map("issued_at") @db.Timestamptz(3)
+  dueDate         DateTime  @map("due_date") @db.Timestamptz(3)
+  /// Upstream reference (ERP doc no., delivery note, etc.).
+  sourceRef       String?   @map("source_ref")
+  createdByUserId String?   @map("created_by_user_id") @db.Uuid
+  cancelledAt     DateTime? @map("cancelled_at") @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  distributor Distributor @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  customer    Customer    @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  createdBy   User?       @relation("TransactionCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  lineItems    TransactionLineItem[]
+  allocations  Allocation[]
+  adjustments  Adjustment[]
+  exceptions   Exception[]
+  ledgerEvents LedgerEvent[]
+  messages     MessageEvent[]
+
+  @@unique([distributorId, invoiceRef])
+  @@index([customerId, status])
+  @@index([distributorId, status])
+  // Overdue / ageing reports and FIFO allocation ordering.
+  @@index([distributorId, dueDate])
+  @@index([customerId, issuedAt])
+  @@map("transactions")
+}
+
+/// Optional line-item breakdown (FR-C2). A transaction may carry either line
+/// items or just a total.
+model TransactionLineItem {
+  id             String   @id @default(uuid()) @db.Uuid
+  transactionId  String   @map("transaction_id") @db.Uuid
+  position       Int
+  description    String
+  quantity       Int
+  unitPriceMinor BigInt   @map("unit_price_minor")
+  lineTotalMinor BigInt   @map("line_total_minor")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  transaction Transaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+
+  @@unique([transactionId, position])
+  @@map("transaction_line_items")
+}
+
+// =============================================================================
+//  PAYMENTS
+// =============================================================================
+
+/// APPEND-ONLY. The raw normalized envelope for every event the payment
+/// adapter delivers, and the system's idempotency boundary (FR-D6).
+///
+/// Ingestion is INSERT-first: a repeated `idempotencyKey` violates the unique
+/// constraint, and the service returns the ORIGINAL outcome without appending
+/// any ledger effect. This is why no payment can ever be counted twice.
+model PaymentEvent {
+  id            String @id @default(uuid()) @db.Uuid
+  distributorId String @map("distributor_id") @db.Uuid
+
+  /// The deduplication key. Caller-supplied and globally unique.
+  idempotencyKey  String @unique @map("idempotency_key")
+  /// Adapter that produced this event (e.g. "simulator", later "wema").
+  provider        String
+  /// The provider's own event id.
+  providerEventId String @map("provider_event_id")
+
+  kind       PaymentEventKind
+  outcome    PaymentEventOutcome
+  /// Verbatim provider payload, kept for provenance and replay.
+  payloadRaw Json                @map("payload_raw")
+
+  /// For REVERSED / FAILED events: the payment this event refers to.
+  referencedPaymentId String? @map("referenced_payment_id") @db.Uuid
+
+  occurredAt DateTime @map("occurred_at") @db.Timestamptz(3)
+  receivedAt DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
+
+  distributor       Distributor @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  referencedPayment Payment?    @relation("PaymentEventReference", fields: [referencedPaymentId], references: [id], onDelete: SetNull)
+
+  /// Set when this event created a Payment (kind = PAYMENT_RECEIVED).
+  payment Payment? @relation("PaymentOriginEvent")
+
+  // A provider must not deliver the same event id twice, independently of the
+  // caller-supplied idempotency key.
+  @@unique([provider, providerEventId])
+  @@index([distributorId, receivedAt])
+  @@index([kind, outcome])
+  @@map("payment_events")
+}
+
+/// An accepted incoming payment. Created only from a PAYMENT_RECEIVED event.
+/// Mutable because it carries allocation projections.
+model Payment {
+  id             String  @id @default(uuid()) @db.Uuid
+  distributorId  String  @map("distributor_id") @db.Uuid
+  /// Null until the payment is matched to a customer. An unmatched payment is
+  /// never auto-assigned below the confidence threshold (PRD §8).
+  customerId     String? @map("customer_id") @db.Uuid
+  paymentEventId String  @unique @map("payment_event_id") @db.Uuid
+
+  amountMinor    BigInt @map("amount_minor")
+  /// [PROJECTION] sum of effective allocations against this payment.
+  allocatedMinor BigInt @default(0) @map("allocated_minor")
+  currency       String @default("NGN") @db.Char(3)
+
+  /// Raw matching signals as delivered by the provider.
+  payerRef    String? @map("payer_ref")
+  narration   String?
+  externalRef String? @map("external_ref")
+
+  matchStatus     PaymentMatchStatus @default(UNMATCHED) @map("match_status")
+  /// Reconciliation confidence in [0.000, 1.000] that produced `matchStatus`.
+  matchConfidence Decimal?           @map("match_confidence") @db.Decimal(4, 3)
+
+  occurredAt DateTime  @map("occurred_at") @db.Timestamptz(3)
+  reversedAt DateTime? @map("reversed_at") @db.Timestamptz(3)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  distributor Distributor  @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  customer    Customer?    @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  originEvent PaymentEvent @relation("PaymentOriginEvent", fields: [paymentEventId], references: [id], onDelete: Restrict)
+
+  referencingEvents PaymentEvent[] @relation("PaymentEventReference")
+  allocations       Allocation[]
+  exceptions        Exception[]
+  ledgerEvents      LedgerEvent[]
+  messages          MessageEvent[]
+
+  // The payment review queue (FR-D4) is driven by this index.
+  @@index([distributorId, matchStatus])
+  @@index([customerId, occurredAt])
+  @@index([payerRef])
+  @@map("payments")
+}
+
+/// APPEND-ONLY. Maps a payment onto one obligation (PRD §7 Allocation).
+///
+/// A payment may span several obligations, so this is a genuine many-to-many
+/// join carrying an amount. An allocation is never edited or deleted: undoing
+/// one inserts a NEW row with `reversesAllocationId` set. `amountMinor` is
+/// therefore always positive and the projection subtracts reversals.
+model Allocation {
+  id            String @id @default(uuid()) @db.Uuid
+  paymentId     String @map("payment_id") @db.Uuid
+  transactionId String @map("transaction_id") @db.Uuid
+  amountMinor   BigInt @map("amount_minor")
+
+  /// Null when the allocation was made automatically by the reconciliation
+  /// engine; set when a human allocated or reversed it (audit trail).
+  createdByUserId      String?  @map("created_by_user_id") @db.Uuid
+  /// When set, this row cancels out the referenced allocation.
+  reversesAllocationId String?  @unique @map("reverses_allocation_id") @db.Uuid
+  /// Free-text justification, required for manual reversals.
+  reason               String?
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  payment     Payment     @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  transaction Transaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  createdBy   User?       @relation("AllocationCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  reverses   Allocation? @relation("AllocationReversal", fields: [reversesAllocationId], references: [id], onDelete: Restrict)
+  reversedBy Allocation? @relation("AllocationReversal")
+
+  @@index([paymentId])
+  @@index([transactionId])
+  @@map("allocations")
+}
+
+/// APPEND-ONLY. Manual, attributable ledger movements: credit notes from
+/// upheld disputes, cash collected outside the rail, write-offs, corrections.
+/// Every row is attributable to a user and timestamped (PRD §8).
+model Adjustment {
+  id            String  @id @default(uuid()) @db.Uuid
+  distributorId String  @map("distributor_id") @db.Uuid
+  customerId    String  @map("customer_id") @db.Uuid
+  /// Null for account-level adjustments not tied to one obligation.
+  transactionId String? @map("transaction_id") @db.Uuid
+  /// Set when this adjustment was produced by resolving a dispute.
+  exceptionId   String? @map("exception_id") @db.Uuid
+
+  kind        AdjustmentKind
+  direction   AdjustmentDirection
+  amountMinor BigInt              @map("amount_minor")
+  reason      String
+
+  createdByUserId String   @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  distributor Distributor  @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  customer    Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  transaction Transaction? @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  exception   Exception?   @relation(fields: [exceptionId], references: [id], onDelete: SetNull)
+  createdBy   User         @relation("AdjustmentCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
+
+  @@index([customerId, createdAt])
+  @@index([transactionId])
+  @@map("adjustments")
+}
+
+// =============================================================================
+//  EXCEPTIONS / DISPUTES
+// =============================================================================
+
+/// A dispute or exception raised against an obligation or a payment
+/// (FR-E1..E3). Mutable: it has a resolution workflow. Resolving one never
+/// edits the disputed transaction — it appends a new Adjustment instead.
+model Exception {
+  id            String  @id @default(uuid()) @db.Uuid
+  distributorId String  @map("distributor_id") @db.Uuid
+  customerId    String  @map("customer_id") @db.Uuid
+  transactionId String? @map("transaction_id") @db.Uuid
+  paymentId     String? @map("payment_id") @db.Uuid
+
+  type               ExceptionType
+  status             ExceptionStatus @default(OPEN)
+  /// Amount claimed by the customer, when quantifiable.
+  claimedAmountMinor BigInt?         @map("claimed_amount_minor")
+  reason             String
+  resolutionNote     String?         @map("resolution_note")
+
+  openedByUserId   String?   @map("opened_by_user_id") @db.Uuid
+  resolvedByUserId String?   @map("resolved_by_user_id") @db.Uuid
+  openedAt         DateTime  @default(now()) @map("opened_at") @db.Timestamptz(3)
+  resolvedAt       DateTime? @map("resolved_at") @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  distributor Distributor  @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  customer    Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  transaction Transaction? @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  payment     Payment?     @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  openedBy    User?        @relation("ExceptionOpenedBy", fields: [openedByUserId], references: [id], onDelete: SetNull)
+  resolvedBy  User?        @relation("ExceptionResolvedBy", fields: [resolvedByUserId], references: [id], onDelete: SetNull)
+
+  notes        ExceptionNote[]
+  evidence     ExceptionEvidence[]
+  adjustments  Adjustment[]
+  ledgerEvents LedgerEvent[]
+  messages     MessageEvent[]
+
+  @@index([customerId, status])
+  @@index([distributorId, status])
+  @@index([transactionId])
+  @@map("exceptions")
+}
+
+/// APPEND-ONLY. Discussion trail on an exception (FR-E2).
+model ExceptionNote {
+  id           String   @id @default(uuid()) @db.Uuid
+  exceptionId  String   @map("exception_id") @db.Uuid
+  authorUserId String?  @map("author_user_id") @db.Uuid
+  body         String
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  exception Exception @relation(fields: [exceptionId], references: [id], onDelete: Cascade)
+  author    User?     @relation(fields: [authorUserId], references: [id], onDelete: SetNull)
+
+  @@index([exceptionId, createdAt])
+  @@map("exception_notes")
+}
+
+/// APPEND-ONLY. Evidence *references* only (FR-E2). No object storage in the
+/// MVP: this records a label and a pointer (delivery note no., file name, URI).
+model ExceptionEvidence {
+  id          String   @id @default(uuid()) @db.Uuid
+  exceptionId String   @map("exception_id") @db.Uuid
+  label       String
+  ref         String
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  exception Exception @relation(fields: [exceptionId], references: [id], onDelete: Cascade)
+
+  @@index([exceptionId])
+  @@map("exception_evidence")
+}
+
+// =============================================================================
+//  THE LEDGER  (append-only source of truth)
+// =============================================================================
+
+/// APPEND-ONLY, TRIGGER-ENFORCED. Every material financial fact, in order.
+///
+/// `seq` is a monotonic BIGSERIAL. It is both the primary key and the
+/// high-water mark the polling endpoint uses (`MAX(seq)`), which is why a
+/// dashboard refresh costs one indexed read.
+///
+/// Business time (`occurredAt`) is kept separate from system time
+/// (`recordedAt`) so deterministic replay of a demo scenario is possible
+/// without lying about when rows were written.
+model LedgerEvent {
+  seq           BigInt @id @default(autoincrement())
+  distributorId String @map("distributor_id") @db.Uuid
+
+  /// Null only for a payment that arrived before it was matched to anyone.
+  customerId    String? @map("customer_id") @db.Uuid
+  transactionId String? @map("transaction_id") @db.Uuid
+  paymentId     String? @map("payment_id") @db.Uuid
+  exceptionId   String? @map("exception_id") @db.Uuid
+
+  type        LedgerEventType
+  /// Denormalized amount for statement rendering. Null for events that carry
+  /// no monetary value.
+  amountMinor BigInt?         @map("amount_minor")
+  /// Full event body. The authoritative detail for replay and projection.
+  payload     Json
+
+  /// Null for system-generated events (e.g. adapter ingestion).
+  actorUserId String? @map("actor_user_id") @db.Uuid
+  /// Command-level idempotency: prevents a double-submitted allocation or
+  /// adjustment from posting twice.
+  dedupeKey   String? @unique @map("dedupe_key")
+
+  occurredAt DateTime @map("occurred_at") @db.Timestamptz(3)
+  recordedAt DateTime @default(now()) @map("recorded_at") @db.Timestamptz(3)
+
+  distributor Distributor  @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  customer    Customer?    @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  transaction Transaction? @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  payment     Payment?     @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  exception   Exception?   @relation(fields: [exceptionId], references: [id], onDelete: Restrict)
+  actor       User?        @relation("LedgerEventActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  // Polling high-water mark and per-relationship statement queries.
+  @@index([distributorId, seq])
+  @@index([customerId, seq])
+  @@index([transactionId, seq])
+  @@index([paymentId])
+  @@index([type, occurredAt])
+  @@map("ledger_events")
+}
+
+// =============================================================================
+//  BEHAVIOURAL INTELLIGENCE
+// =============================================================================
+
+/// APPEND-ONLY. One computed Trust Score reading (FR-G1..G3).
+///
+/// Snapshots are immutable so a score *change* is explainable by diffing two
+/// readings. `factors` carries all six weighted factors with their subscore,
+/// weight and contribution; `facts` carries the exact ledger inputs used, so
+/// any historical score can be recomputed and verified.
+model BehaviourSnapshot {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @map("customer_id") @db.Uuid
+  computedAt DateTime @map("computed_at") @db.Timestamptz(3)
+
+  status BehaviourSnapshotStatus
+  /// 0–100. Null when `status` is INSUFFICIENT_HISTORY — a new customer is
+  /// never given a false-precision score (FR-G2).
+  score  Int?
+  band   TrustBand?
+
+  /// Six-factor breakdown: id, label, weight, subscore, contribution, inputs,
+  /// explanation. Always populated, so the UI can never show an unexplained
+  /// score.
+  factors Json
+  /// The LedgerFacts input the score was computed from.
+  facts   Json
+
+  /// Gate inputs, denormalized for cheap filtering and for showing progress
+  /// toward the minimum-history threshold.
+  transactionCount Int      @map("transaction_count")
+  tenureDays       Int      @map("tenure_days")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  // Latest-snapshot-per-customer lookup.
+  @@index([customerId, computedAt])
+  @@index([status, score])
+  @@map("behaviour_snapshots")
+}
+
+// =============================================================================
+//  MESSAGING (simulated)
+// =============================================================================
+
+/// APPEND-ONLY. An outbound or inbound simulated WhatsApp message (PRD §7
+/// MessageEvent, FR-F1..F4).
+///
+/// No live provider is contacted, by design. `payload` holds the mocked
+/// provider envelope so the demo UI can render a realistic thread and a real
+/// provider could later be dropped in behind the same interface.
+model MessageEvent {
+  id            String @id @default(uuid()) @db.Uuid
+  distributorId String @map("distributor_id") @db.Uuid
+  customerId    String @map("customer_id") @db.Uuid
+
+  direction MessageDirection
+  /// Null for free-text inbound messages.
+  template  MessageTemplate?
+  channel   ChannelKind      @default(WHATSAPP)
+  /// Destination for OUTBOUND, sender for INBOUND.
+  address   String
+  body      String
+  payload   Json
+  status    MessageStatus    @default(SENT)
+
+  /// Optional context so a message can be traced to what triggered it.
+  transactionId String? @map("transaction_id") @db.Uuid
+  paymentId     String? @map("payment_id") @db.Uuid
+  exceptionId   String? @map("exception_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  distributor Distributor  @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  customer    Customer     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  transaction Transaction? @relation(fields: [transactionId], references: [id], onDelete: SetNull)
+  payment     Payment?     @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+  exception   Exception?   @relation(fields: [exceptionId], references: [id], onDelete: SetNull)
+
+  @@index([customerId, createdAt])
+  @@index([distributorId, createdAt])
+  @@map("message_events")
+}
+
+// =============================================================================
+//  AUDIT
+// =============================================================================
+
+/// APPEND-ONLY. Who did what, when, with before/after context where relevant
+/// (PRD §7 AuditEvent, §13 observability).
+///
+/// `action`, `entityType` and `entityId` are deliberately free-form strings
+/// rather than enums: the audit log must be able to record actions added in
+/// later phases without a migration.
+model AuditEvent {
+  id            String  @id @default(uuid()) @db.Uuid
+  distributorId String  @map("distributor_id") @db.Uuid
+  actorUserId   String? @map("actor_user_id") @db.Uuid
+
+  action     String
+  entityType String  @map("entity_type")
+  entityId   String  @map("entity_id")
+  before     Json?
+  after      Json?
+  /// Correlates an audit entry with the request that produced it.
+  requestId  String? @map("request_id")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  distributor Distributor @relation(fields: [distributorId], references: [id], onDelete: Cascade)
+  actor       User?       @relation("AuditEventActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([actorUserId, createdAt])
+  @@index([distributorId, createdAt])
+  @@map("audit_events")
+}

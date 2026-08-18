@@ -1,0 +1,28 @@
+# dependencies
+node_modules/
+
+# environment
+.env
+.env.local
+!.env.example
+
+# local database (PGlite data directory)
+.data/
+
+# Prisma generated client
+src/generated/
+
+# build output
+dist/
+.next/
+*.tsbuildinfo
+
+# logs
+*.log
+npm-debug.log*
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
