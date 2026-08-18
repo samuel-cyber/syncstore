@@ -5,8 +5,22 @@
  * schema and verify that seeding twice produces identical data — the property
  * the whole "reset and replay the demo" story depends on.
  */
+import { databaseUrl, schemaFromUrl } from '../db/client.ts';
 import type { PrismaClient } from '../generated/prisma/client.ts';
 import type { SeedData } from './seedData.ts';
+
+/**
+ * Resolves the schema to operate on.
+ *
+ * Raw SQL below is schema-QUALIFIED rather than relying on `current_schema()`.
+ * Prisma's driver adapter qualifies its own generated queries from its `schema`
+ * option but never issues `SET search_path`, so raw statements would otherwise
+ * inherit whatever the session last pointed at — which, on the bundled PGlite
+ * server with its shared session, can be a schema that no longer exists.
+ */
+function resolveSchema(schema?: string): string {
+  return schema ?? schemaFromUrl(databaseUrl());
+}
 
 /**
  * Empties every table.
@@ -16,20 +30,22 @@ import type { SeedData } from './seedData.ts';
  * row-level triggers for TRUNCATE, which makes this the one deliberate
  * administrative reset path. No application code path can reach it.
  */
-export async function truncateAll(prisma: PrismaClient): Promise<number> {
+export async function truncateAll(prisma: PrismaClient, schema?: string): Promise<number> {
+  const target = resolveSchema(schema);
   const tables = await prisma.$queryRaw<{ table_name: string }[]>`
     SELECT table_name
     FROM information_schema.tables
-    WHERE table_schema = current_schema()
+    WHERE table_schema = ${target}
       AND table_type = 'BASE TABLE'
       AND table_name <> '_prisma_migrations'
   `;
   if (tables.length === 0) {
     throw new Error(
-      'No tables found. Run `npm run db:deploy` first (and `npm run pg` in another terminal).',
+      `No tables found in schema "${target}". Run \`npm run db:deploy\` first ` +
+        '(and `npm run pg` in another terminal).',
     );
   }
-  const list = tables.map((t) => `"${t.table_name}"`).join(', ');
+  const list = tables.map((t) => `"${target}"."${t.table_name}"`).join(', ');
   await prisma.$executeRawUnsafe(`TRUNCATE TABLE ${list} RESTART IDENTITY CASCADE`);
   return tables.length;
 }
@@ -65,8 +81,12 @@ export async function writeSeedData(prisma: PrismaClient, data: SeedData): Promi
 }
 
 /** Truncate, then write. The full reset-and-seed cycle. */
-export async function reseed(prisma: PrismaClient, data: SeedData): Promise<number> {
-  const truncated = await truncateAll(prisma);
+export async function reseed(
+  prisma: PrismaClient,
+  data: SeedData,
+  options?: { schema?: string },
+): Promise<number> {
+  const truncated = await truncateAll(prisma, options?.schema);
   await writeSeedData(prisma, data);
   return truncated;
 }

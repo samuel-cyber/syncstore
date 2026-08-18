@@ -64,4 +64,47 @@ if [ "$status" -eq 0 ]; then
   echo "✓ structural guards: determinism, layering and money discipline hold in $domain"
 fi
 
+# --- 4. auth secrets ----------------------------------------------------------
+# Passwords, hashes, tokens and the signing secret must never be logged. A
+# single stray console.log is how credentials end up in a terminal recording.
+if [ -d src ]; then
+  secret_logs=$(grep -rnE 'console\.(log|info|warn|error|debug)\([^)]*(password|passwordHash|SESSION_SECRET|sessionSecret|setCookie|\btoken\b)' src \
+    --include='*.ts' | grep -v '^src/generated/' || true)
+
+  if [ -n "$secret_logs" ]; then
+    status=1
+    echo "✗ auth: credentials, tokens and secrets must never be logged."
+    echo "$secret_logs" | sed 's/^/    /'
+  fi
+
+  # --- 5. single hashing / signing implementation -----------------------------
+  # scrypt and HMAC belong in src/auth only. A second implementation elsewhere
+  # would drift from the one the login path verifies against.
+  # Matches call sites (`name(`) so prose mentioning "scrypt" does not trip it.
+  stray_crypto=$(grep -rnE '\b(scryptSync|scrypt|createHmac|pbkdf2Sync|pbkdf2|createCipheriv)[[:space:]]*\(' src \
+    --include='*.ts' | grep -v '^src/generated/' | grep -v '^src/auth/' || true)
+
+  if [ -n "$stray_crypto" ]; then
+    status=1
+    echo "✗ auth: password hashing and signing must live in src/auth only."
+    echo "$stray_crypto" | sed 's/^/    /'
+  fi
+
+  # --- 6. no shadow guards ----------------------------------------------------
+  # Authorization decisions have exactly one home. A second requirePermission
+  # defined elsewhere is how policy quietly forks.
+  shadow_guards=$(grep -rnE '(function|const)\s+(requireAuth|requireRole|requirePermission|requireAnyPermission)\b' src \
+    --include='*.ts' | grep -v '^src/generated/' | grep -v '^src/auth/guards\.ts:' || true)
+
+  if [ -n "$shadow_guards" ]; then
+    status=1
+    echo "✗ auth: guards may only be defined in src/auth/guards.ts."
+    echo "$shadow_guards" | sed 's/^/    /'
+  fi
+
+  if [ "$status" -eq 0 ]; then
+    echo "✓ auth guards: no secret logging, one hashing implementation, one guard module"
+  fi
+fi
+
 exit "$status"

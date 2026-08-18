@@ -35,7 +35,8 @@
  *  - All figures are synthetic. They are internally consistent but they are
  *    not real trading data.
  */
-import { createHash, scryptSync } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { hashPasswordWithSalt } from '../auth/password.ts';
 import { addDays, MS_PER_DAY } from '../domain/clock.ts';
 import { fromNaira, type Minor, ZERO } from '../domain/money.ts';
 
@@ -46,11 +47,26 @@ import { fromNaira, type Minor, ZERO } from '../domain/money.ts';
  */
 export const DEMO_EPOCH = '2026-08-18T09:00:00.000Z';
 
-/** Password for every seeded user. Demo only. */
+/**
+ * Password for every seeded user. DEVELOPMENT AND DEMO ONLY — these accounts
+ * exist so the team and the judges can sign in to a freshly seeded database.
+ * Never seed these into a real deployment.
+ */
 export const DEMO_PASSWORD = 'demo1234';
 
-/** Fixed salt so the seeded hash is byte-identical across runs. Demo only. */
-const DEMO_PASSWORD_SALT = 'syncstore-demo-salt';
+/** Seeded account emails (documented in docs/AUTH.md). */
+export const DEMO_ADMIN_EMAIL = 'admin@syncstore.local';
+export const DEMO_OPERATOR_EMAIL = 'operator@syncstore.local';
+
+/**
+ * Salt prefix for seeded passwords.
+ *
+ * Real accounts get a random salt from `hashPassword`. Seeded accounts derive a
+ * FIXED salt per email instead, purely so reseeding produces byte-identical
+ * rows (see tests/integration/seed-determinism.test.ts). Predictable salts are
+ * acceptable only because these are throwaway demo credentials.
+ */
+const DEMO_SALT_PREFIX = 'syncstore-demo-salt';
 
 /**
  * Derives a stable UUID from a readable key, e.g. `idFor('txn:grace:1006')`.
@@ -72,8 +88,13 @@ export function idFor(key: string): string {
   ].join('-');
 }
 
-export function hashDemoPassword(password: string, salt = DEMO_PASSWORD_SALT): string {
-  return `scrypt$${salt}$${scryptSync(password, salt, 64).toString('hex')}`;
+/**
+ * Hashes a seeded password deterministically, using the same scrypt
+ * implementation the login path verifies against (`src/auth/password.ts`).
+ * The salt is derived per email so the two demo users do not share one.
+ */
+export function hashDemoPassword(password: string, saltKey: string): string {
+  return hashPasswordWithSalt(password, `${DEMO_SALT_PREFIX}:${saltKey}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -608,9 +629,9 @@ export function buildSeedData(now: Date): SeedData {
     {
       id: adminId,
       distributorId,
-      email: 'admin@adeyemi.test',
+      email: DEMO_ADMIN_EMAIL,
       name: 'Folake Adeyemi',
-      passwordHash: hashDemoPassword(DEMO_PASSWORD),
+      passwordHash: hashDemoPassword(DEMO_PASSWORD, DEMO_ADMIN_EMAIL),
       role: 'ADMIN',
       isActive: true,
       createdAt: distributorCreatedAt,
@@ -619,9 +640,9 @@ export function buildSeedData(now: Date): SeedData {
     {
       id: operatorId,
       distributorId,
-      email: 'ops@adeyemi.test',
+      email: DEMO_OPERATOR_EMAIL,
       name: 'Musa Bello',
-      passwordHash: hashDemoPassword(DEMO_PASSWORD),
+      passwordHash: hashDemoPassword(DEMO_PASSWORD, DEMO_OPERATOR_EMAIL),
       role: 'OPERATOR',
       isActive: true,
       createdAt: distributorCreatedAt,

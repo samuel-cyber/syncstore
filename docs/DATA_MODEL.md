@@ -330,9 +330,10 @@ exactly.
 **Documented assumptions** (PRD §10 requires these to be explicit):
 
 - All figures are synthetic. Internally consistent, but not real trading data.
-- Credentials are `admin@adeyemi.test` / `ops@adeyemi.test`, password
-  `demo1234`, hashed with scrypt using a **fixed salt** so rows are identical
-  across runs. A real deployment uses a random per-user salt.
+- Credentials are `admin@syncstore.local` / `operator@syncstore.local`, password
+  `demo1234`, hashed with scrypt using a **fixed salt derived per email** so
+  rows are identical across runs. Real accounts get a random salt. Development
+  and demo only — see `docs/AUTH.md`.
 - Only **one** `behaviour_snapshots` row is seeded, for Northgate, with status
   `INSUFFICIENT_HISTORY` and no score. The Trust Score formula is a later phase;
   seeding invented scores would put fabricated numbers in the database that the

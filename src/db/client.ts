@@ -8,6 +8,7 @@
  */
 import process from 'node:process';
 import { PrismaPg } from '@prisma/adapter-pg';
+import pg from 'pg';
 import { PrismaClient } from '../generated/prisma/client.ts';
 
 export function databaseUrl(): string {
@@ -21,16 +22,49 @@ export function databaseUrl(): string {
 }
 
 /**
- * Builds a client. Pass `schema` to target a non-default Postgres schema —
- * used by tests so each file works in isolation.
+ * Reads the target schema out of a connection string's `?schema=` parameter,
+ * defaulting to `public`.
+ *
+ * Prisma 7's driver adapter does NOT parse `?schema=` itself — it only honours
+ * the `schema` option. Without this, the adapter never issues `SET search_path`
+ * and queries land wherever the session happens to point.
+ */
+export function schemaFromUrl(connectionString: string): string {
+  try {
+    const parsed = new URL(connectionString);
+    return parsed.searchParams.get('schema') || 'public';
+  } catch {
+    return 'public';
+  }
+}
+
+/**
+ * Builds a client.
+ *
+ * The schema is resolved from `options.schema`, else the URL's `?schema=`, else
+ * `public`, and requested two ways: as a libpq startup option (which a real
+ * PostgreSQL server applies per connection) and as the adapter's `schema`
+ * option.
+ *
+ * On the bundled PGlite dev server neither takes effect: it shares one
+ * PostgreSQL session across all TCP connections and ignores startup options
+ * (docs/DATA_MODEL.md §7), so there `search_path` is whatever the last
+ * connection set. That is why `tests/support/db.ts` restores it to `public` on
+ * close — without it a finished test run leaves the shared session pointing at a
+ * dropped schema and the next `db:seed` fails with "table does not exist".
  */
 export function createPrismaClient(options?: {
   connectionString?: string;
   schema?: string;
 }): PrismaClient {
   const connectionString = options?.connectionString ?? databaseUrl();
-  const adapter = options?.schema
-    ? new PrismaPg({ connectionString }, { schema: options.schema })
-    : new PrismaPg({ connectionString });
-  return new PrismaClient({ adapter });
+  const schema = options?.schema ?? schemaFromUrl(connectionString);
+
+  const pool = new pg.Pool({ connectionString, options: `-c search_path="${schema}"` });
+
+  return new PrismaClient({
+    // disposeExternalPool: $disconnect() must close the pool we created,
+    // otherwise a test process finishes with an open handle and hangs.
+    adapter: new PrismaPg(pool, { schema, disposeExternalPool: true }),
+  });
 }

@@ -11,7 +11,13 @@
 import process from 'node:process';
 import 'dotenv/config';
 import { createPrismaClient } from '../src/db/client.ts';
-import { buildSeedData, DEMO_PASSWORD, resolveSeedNow } from '../src/demo/seedData.ts';
+import {
+  buildSeedData,
+  DEMO_ADMIN_EMAIL,
+  DEMO_OPERATOR_EMAIL,
+  DEMO_PASSWORD,
+  resolveSeedNow,
+} from '../src/demo/seedData.ts';
 import { reseed } from '../src/demo/seedWriter.ts';
 import { formatNaira } from '../src/domain/money.ts';
 
@@ -69,7 +75,9 @@ async function main(): Promise<void> {
   });
   console.log(`[seed] payments awaiting review: ${unmatched}`);
   console.log(`[seed] open exceptions:          ${openExceptions}`);
-  console.log(`[seed] login: admin@adeyemi.test / ops@adeyemi.test  password: ${DEMO_PASSWORD}`);
+  console.log('[seed] development-only credentials (never use in a real deployment):');
+  console.log(`         ADMIN     ${DEMO_ADMIN_EMAIL}    password: ${DEMO_PASSWORD}`);
+  console.log(`         OPERATOR  ${DEMO_OPERATOR_EMAIL}  password: ${DEMO_PASSWORD}`);
 }
 
 try {

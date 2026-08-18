@@ -67,7 +67,7 @@ async function assertRowCountAtLeast(table: string, minimum: number): Promise<vo
 before(async () => {
   db = await freshSchema('seed_determinism');
   prisma = createPrismaClient({ schema: SCHEMA });
-  await reseed(prisma, buildSeedData(new Date(DEMO_EPOCH)));
+  await reseed(prisma, buildSeedData(new Date(DEMO_EPOCH)), { schema: SCHEMA });
 });
 
 after(async () => {
@@ -79,7 +79,7 @@ test('seeding twice produces an identical database', async () => {
   // `before` has already seeded once.
   const first = await databaseFingerprint();
 
-  await reseed(prisma, buildSeedData(new Date(DEMO_EPOCH)));
+  await reseed(prisma, buildSeedData(new Date(DEMO_EPOCH)), { schema: SCHEMA });
   const second = await databaseFingerprint();
 
   assert.deepEqual(

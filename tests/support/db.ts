@@ -121,6 +121,10 @@ export async function freshSchema(name: string): Promise<Db> {
     },
     async close() {
       await client.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      // Leave the session pointing somewhere that exists. On the bundled PGlite
+      // server the session is shared, so a dangling search_path from this file
+      // would break the next process to connect (including `npm run db:seed`).
+      await client.query('SET search_path TO public').catch(() => {});
       await client.end();
     },
   };

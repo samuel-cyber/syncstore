@@ -7,10 +7,10 @@ trade activity into behavioural signals for credit decisions.
 
 Hackaholics 7.0 — Digital Transformation.
 
-> **Status: database and domain foundation only.** The schema, migrations,
-> deterministic seed and money/clock primitives are built and tested. The
-> payment engine, Trust Score, anomaly detection, messaging and frontend are
-> not — see [Roadmap](#roadmap).
+> **Status: database foundation + authentication.** The schema, migrations,
+> deterministic seed, money/clock primitives and session auth with role-based
+> authorization are built and tested. The payment engine, Trust Score, anomaly
+> detection, messaging and frontend are not — see [Roadmap](#roadmap).
 
 ## Requirements
 
@@ -37,8 +37,9 @@ npm run db:setup
 npm run check
 ```
 
-Seeded logins: `admin@adeyemi.test` (ADMIN) and `ops@adeyemi.test` (OPERATOR),
-password `demo1234`. Demo credentials only.
+Seeded logins: `admin@syncstore.local` (ADMIN) and `operator@syncstore.local`
+(OPERATOR), password `demo1234`. Development and demo only — see
+[docs/AUTH.md](docs/AUTH.md).
 
 ## Project layout
 
@@ -51,6 +52,13 @@ prisma/
   seed.ts                    seed CLI
 
 src/
+  auth/                      scrypt passwords, signed session cookies, guards
+    password.ts              hash / verify (the only hashing implementation)
+    session.ts               HMAC-signed token + cookie serialisation
+    permissions.ts           the single role -> permission map
+    guards.ts                requireAuth / requireRole / requirePermission
+    service.ts               login, logout, cookie -> verified session
+    handlers.ts              login / session / logout HTTP handlers
   domain/                    PURE. no database, no clock, no randomness
     money.ts                 integer kobo arithmetic
     clock.ts                 the only seam through which time enters
@@ -109,6 +117,8 @@ PRD: [docs/PRD_extracted.txt](docs/PRD_extracted.txt)
 `npm run db:studio` | browse the data |
 `npm test` | all tests |
 `npm run test:unit` | unit tests only (no database needed) |
+`npm run lint` | static-analysis guards (determinism, layering, auth secrets) |
+`npm run build` | `prisma generate` + `tsc --noEmit` |
 `npm run typecheck` | `tsc --noEmit` |
 `npm run check` | structural guards + schema validate + typecheck + tests |
 
@@ -134,7 +144,7 @@ Stated plainly because PRD §21 requires the team to be able to answer it.
 
 | | |
 |---|---|
-| **Real** | The PostgreSQL schema, its constraints and triggers; the ledger design; money arithmetic; every test. |
+| **Real** | The PostgreSQL schema, its constraints and triggers; the ledger design; money arithmetic; authentication and authorization; every test. |
 | **Simulated by design** | Payments (an internal adapter, never a bank API) and WhatsApp messaging. Neither is a fallback — no live provider is contacted at any point. |
 | **Synthetic** | All seeded figures. Internally consistent, not real trading data. |
 | **Not built yet** | Payment/reconciliation engine, Trust Score, anomaly detection, messaging templates, frontend. |
@@ -148,11 +158,13 @@ Built:
 - [x] Schema, migrations, append-only ledger, idempotency constraints
 - [x] Deterministic seed data
 - [x] Money and clock primitives; structural guards
+- [x] Authentication (scrypt + signed session cookie) and role-based
+      authorization — see [docs/AUTH.md](docs/AUTH.md)
 
 Next, in order:
 
 - [ ] Ledger core: event types, state machines, projection fold + rebuild
-- [ ] Auth, roles, customer and transaction management
+- [ ] Customer and transaction management (behind the existing guards)
 - [ ] Payment adapter, idempotent ingestion, reconciliation, review queue
 - [ ] Exceptions, adjustments, statements
 - [ ] Simulated WhatsApp templates + polling updates
